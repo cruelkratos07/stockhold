@@ -35,9 +35,12 @@ def create_app(path="stock.db", clock=time.time):
         """)
 
     @contextmanager
-    def transaction():
+    def transaction(*, write=False):
         with closing(sqlite3.connect(path, timeout=5)) as db, db:
             db.row_factory = sqlite3.Row
+            if not write:
+                yield db, clock()
+                return
             db.execute("PRAGMA foreign_keys=ON")
             # Serialize the availability check and insert across worker processes.
             try:
@@ -50,14 +53,14 @@ def create_app(path="stock.db", clock=time.time):
             db.execute("UPDATE holds SET state='expired' WHERE state='held' AND deadline<=?", (now,))
             yield db, now
 
-    def balance(db, sku):
+    def balance(db, sku, now):
         row = db.execute("""
             SELECT s.capacity,
-                COALESCE(SUM(h.units) FILTER (WHERE h.state='held'),0) AS held,
+                COALESCE(SUM(h.units) FILTER (WHERE h.state='held' AND h.deadline>?),0) AS held,
                 COALESCE(SUM(h.units) FILTER (WHERE h.state='sold'),0) AS sold
             FROM stock s LEFT JOIN holds h ON s.sku=h.sku AND h.state IN ('held','sold')
             WHERE s.sku=? GROUP BY s.sku
-        """, (sku,)).fetchone()
+        """, (now, sku)).fetchone()
         if not row:
             raise HTTPException(404, "Unknown SKU")
         return dict(row, available=row["capacity"] - row["held"] - row["sold"])
@@ -70,18 +73,18 @@ def create_app(path="stock.db", clock=time.time):
 
     @api.get("/stock/{sku}")
     def stock(sku: str):
-        with transaction() as (db, _):
-            return balance(db, sku)
+        with transaction() as (db, now):
+            return balance(db, sku, now)
 
     @api.post("/holds")
     def reserve(body: Request, key: Annotated[str, Header(alias="Idempotency-Key", pattern=r"^[a-zA-Z0-9_-]{1,100}$")]):
-        with transaction() as (db, now):
+        with transaction(write=True) as (db, now):
             prior = db.execute("SELECT id,sku,units,ttl FROM holds WHERE token=?", (key,)).fetchone()
             if prior:
                 if tuple(prior)[1:] != (body.sku, body.units, body.ttl):
                     raise HTTPException(409, "Key already used for a different request")
                 return lookup(db, prior["id"])
-            if balance(db, body.sku)["available"] < body.units:
+            if balance(db, body.sku, now)["available"] < body.units:
                 raise HTTPException(409, "Insufficient stock")
             uid = uuid4().hex
             db.execute("INSERT INTO holds VALUES (?,?,?,?,?,?,'held')",
@@ -90,17 +93,21 @@ def create_app(path="stock.db", clock=time.time):
 
     @api.get("/holds/{hold_id}")
     def status(hold_id: str):
-        with transaction() as (db, _):
-            return lookup(db, hold_id)
+        with transaction() as (db, now):
+            hold = lookup(db, hold_id)
+            if hold["state"] == "held" and hold["deadline"] <= now:
+                hold["state"] = "expired"
+            return hold
 
     def transition(hold_id, target):
-        with transaction() as (db, _):
-            current = lookup(db, hold_id)["state"]
+        with transaction(write=True) as (db, _):
+            hold = lookup(db, hold_id)
+            current = hold["state"]
             if current == "held":
                 db.execute("UPDATE holds SET state=? WHERE id=?", (target, hold_id))
             elif current != target:
                 raise HTTPException(409, f"Hold already {current}")
-            return lookup(db, hold_id)
+            return dict(hold, state=target)
 
     @api.post("/holds/{hold_id}/confirm")
     def confirm(hold_id: str):

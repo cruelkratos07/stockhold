@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -45,6 +47,15 @@ class Checkout(unittest.TestCase):
         self.assertEqual(self.book(ttl=6).status_code, 409)
         self.assertEqual(self.book("b").status_code, 409)
         self.assertEqual(self.book("b", units=1).status_code, 200)
+
+    def test_reads_during_write(self):
+        uid = self.book().json()["id"]
+        with closing(sqlite3.connect(self.path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            self.assertEqual(self.stock()["available"], 1)
+            self.now += 5
+            self.assertEqual(self.stock()["available"], 3)
+            self.assertEqual(self.client.get(f"/holds/{uid}").json()["state"], "expired")
 
     def test_exact_deadline(self):
         uid = self.book().json()["id"]

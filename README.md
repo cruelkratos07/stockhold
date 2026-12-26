@@ -26,8 +26,8 @@ Open [interactive API docs](http://127.0.0.1:8000/docs). Send POST /holds with t
 
 ## Why it works
 
-Every operation takes a SQLite write lock with BEGIN IMMEDIATE before reading the clock. Expiry, the stock check and insertion share one transaction. A second writer sees the first one's committed allocation. Availability is capacity minus held and sold units. A unique key binds each successful request to its original SKU, units and TTL.
+Each write takes a SQLite write lock with BEGIN IMMEDIATE before reading the clock. Expiry, the stock check and insertion share one transaction. A second writer sees the first one's committed allocation. Availability is capacity minus held and sold units. A unique key binds each successful request to its original SKU, units and TTL.
 
-This design serializes even reads and retains historical holds. It suits a single machine and a small catalog. A busy store would need contention measurements, retention rules and access controls. Keep this unauthenticated demo on localhost. All inventory is synthetic.
+GET requests compute expiry without taking the writer lock. The database retains historical holds. It suits a single machine and a small catalog. A busy store would need contention measurements, retention rules and access controls. Keep this unauthenticated demo on localhost. All inventory is synthetic.
 
 [commercetools inventory reservations](https://docs.commercetools.com/api/releases/2026-03-16-inventory-reservations-feature-available-in-public-beta) describes the checkout problem behind this exercise.
